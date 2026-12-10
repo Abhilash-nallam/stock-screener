@@ -1,0 +1,38 @@
+name: NiftyMind AI CI
+
+on:
+  push:
+    branches: [NifityMind]
+    paths:
+      - "niftymind-ai/**"
+      - ".github/workflows/niftymind-ci.yml"
+  pull_request:
+    paths:
+      - "niftymind-ai/**"
+      - ".github/workflows/niftymind-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: niftymind-ai
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: niftymind-ai/requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: Compile Python files
+        run: python -m compileall -q .
+      - name: Run indicator tests
+        run: PYTHONPATH=. pytest -q
