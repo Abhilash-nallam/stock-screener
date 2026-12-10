@@ -1,126 +1,152 @@
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import streamlit as st
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import plotly.express as px
+from datetime import date
 
-from niftymind.data import fetch_history
-from niftymind.indicators import add_indicators, classify_trend
-from niftymind.universe import INDEXES, WATCHLISTS, STOCKS
+from niftymind.groww_client import GrowwClient, GrowwAPIError
+from niftymind.orderflow import depth_frame, depth_metrics, footprint_status
+from niftymind.options import normalize_chain
+from niftymind.paper import open_paper_trade, mark_to_market
 
 st.set_page_config(page_title="NiftyMind AI", page_icon="📈", layout="wide")
-st.markdown("""<style>.block-container{padding-top:1.4rem}.metric-card{border:1px solid #333;border-radius:12px;padding:12px}</style>""", unsafe_allow_html=True)
 st.title("📈 NiftyMind AI")
-st.caption("Indian market intelligence · Technical analysis · Paper analysis only")
+st.caption("Groww market data · Order-flow observation · Options Greeks · Paper trading only")
 
-@st.cache_data(ttl=300, show_spinner=False)
-def load(symbol, period, interval):
-    return fetch_history(symbol, period, interval)
-
-with st.sidebar:
-    st.header("Market controls")
-    group=st.selectbox("Universe",list(WATCHLISTS))
-    choices=WATCHLISTS[group]
-    label=st.selectbox("Instrument",list(choices))
-    symbol=choices[label]
-    timeframe=st.radio("Timeframe",["Daily","5-minute intraday"])
-    interval="1d" if timeframe=="Daily" else "5m"
-    period="6mo" if interval=="1d" else "5d"
-    st.divider()
-    scan_group=st.selectbox("Scanner universe",list(STOCKS))
-    scan_names=list(STOCKS[scan_group])
-    selected=st.multiselect("Stocks to scan (max 15)",scan_names,default=scan_names[:8])
-    scan=st.button("🔎 Run stock scan",use_container_width=True)
-    if st.button("↻ Refresh cached data",use_container_width=True):
-        st.cache_data.clear()
-        st.rerun()
-    st.caption("Yahoo Finance is an unofficial, potentially delayed data source.")
-
-def chart(df,title):
-    d=df.tail(180)
-    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.04,row_heights=[.75,.25])
-    fig.add_trace(go.Candlestick(x=d.index,open=d.Open,high=d.High,low=d.Low,close=d.Close,name="Price"),row=1,col=1)
-    for col,name in [("EMA20","EMA 20"),("EMA50","EMA 50"),("VWAP","VWAP / daily proxy")]:
-        fig.add_trace(go.Scatter(x=d.index,y=d[col],name=name),row=1,col=1)
-    fig.add_trace(go.Bar(x=d.index,y=d.Volume,name="Volume"),row=2,col=1)
-    fig.update_layout(title=title,height=620,xaxis_rangeslider_visible=False,margin=dict(l=10,r=10,t=60,b=10))
-    return fig
-
-tabs=st.tabs(["📊 Market dashboard","🔍 Stock scanner","📘 Indicator guide"])
-with tabs[0]:
-    st.subheader("Market overview")
-    cols=st.columns(3)
-    for col,(name,ticker) in zip(cols,INDEXES.items()):
-        with col:
-            try:
-                x=add_indicators(load(ticker,"3mo","1d"))
-                if x.empty: col.metric(name,"Unavailable")
-                else:
-                    last=x.iloc[-1]; prev=x.iloc[-2]
-                    col.metric(name,f"{last.Close:,.2f}",f"{(last.Close/prev.Close-1)*100:+.2f}%")
-                    col.caption(classify_trend(x)["label"])
-            except Exception: col.metric(name,"Unavailable")
-    st.divider()
+def get_token():
     try:
-        raw=load(symbol,period,interval)
-        df=add_indicators(raw,intraday=interval=="5m")
-        if df.empty or len(df)<5: st.warning("Not enough candles returned. Try another instrument or daily timeframe.")
+        return st.secrets.get("GROWW_ACCESS_TOKEN", "")
+    except Exception:
+        return ""
+
+token = get_token()
+if token:
+    client = GrowwClient(token)
+    st.sidebar.success("Groww credentials configured")
+else:
+    client = None
+    st.sidebar.warning("Groww API not connected")
+    st.sidebar.markdown("Add `GROWW_ACCESS_TOKEN` under Streamlit Cloud → App settings → Secrets after subscribing to Groww Trading API.")
+st.sidebar.caption("No broker order placement is implemented. This app is paper-only.")
+
+tab_market, tab_flow, tab_options, tab_paper = st.tabs([
+    "📊 Market overview", "🧭 Order Flow", "🧮 Options Greeks", "📝 Paper Trading"
+])
+
+with tab_market:
+    st.subheader("Live market snapshot")
+    st.caption("Quotes are fetched from Groww when you press Refresh. Values are not streamed continuously in this first connector release.")
+    symbol = st.selectbox("Index / instrument", ["NIFTY", "BANKNIFTY"])
+    if st.button("↻ Refresh market quote", key="quote_refresh", disabled=client is None):
+        try:
+            quote = client.quote(symbol, "CASH")
+            st.session_state["last_quote"] = quote
+            st.session_state["last_quote_symbol"] = symbol
+        except GrowwAPIError as exc:
+            st.error(str(exc))
+    quote = st.session_state.get("last_quote") if st.session_state.get("last_quote_symbol") == symbol else None
+    if quote:
+        ltp = quote.get("last_price")
+        a,b,c,d = st.columns(4)
+        a.metric("Last traded price", f"₹{float(ltp):,.2f}" if ltp is not None else "—")
+        b.metric("Day change", f"{float(quote.get('day_change_perc') or 0):+.2f}%")
+        c.metric("Traded volume", f"{int(quote.get('volume') or 0):,}")
+        d.metric("Open interest", f"{int(quote.get('open_interest') or 0):,}")
+        st.caption(f"Last trade time (provider): {quote.get('last_trade_time', 'Not supplied')}")
+    elif not client:
+        st.info("The dashboard is ready, but live values remain disabled until a Groww API subscription and access token are configured.")
+    else:
+        st.info("Press Refresh market quote to request the latest Groww snapshot.")
+
+with tab_flow:
+    st.subheader("Order Flow Intelligence")
+    st.warning("Market depth is resting liquidity, not executed buyer/seller volume. Do not interpret it as true footprint Delta.")
+    q = st.session_state.get("last_quote")
+    if q:
+        metrics = depth_metrics(q)
+        a,b,c = st.columns(3)
+        a.metric("Total bid quantity", f"{metrics['buy_qty']:,.0f}")
+        b.metric("Total ask quantity", f"{metrics['sell_qty']:,.0f}")
+        c.metric("Depth imbalance", f"{metrics['imbalance_pct']:+.1f}%" if metrics["imbalance_pct"] is not None else "—")
+        st.write("**Liquidity observation:**", metrics["label"])
+        ladder = depth_frame(q.get("depth"))
+        if not ladder.empty:
+            st.dataframe(ladder, use_container_width=True, hide_index=True)
+            chart = px.bar(ladder, x="Price", y="Quantity", color="Side", orientation="v", title="Groww market depth snapshot")
+            st.plotly_chart(chart, use_container_width=True)
         else:
-            result=classify_trend(df); last=df.iloc[-1]
-            a,b,c,d=st.columns(4)
-            a.metric("Latest close",f"{last.Close:,.2f}")
-            b.metric("Trend",result["label"])
-            c.metric("RSI 14",f"{last.RSI:.1f}" if pd.notna(last.RSI) else "—")
-            d.metric("Score",f'{result["score"]:+d}/5')
-            st.info(result["summary"])
-            with st.expander("Evidence behind this classification",expanded=True):
-                for e in result["evidence"]:
-                    st.write(("🟢 " if e["positive"] else "🔴 " if e["negative"] else "⚪ ")+e["text"])
-            st.plotly_chart(chart(df,f"{label} · {timeframe}"),use_container_width=True)
-            st.dataframe(pd.DataFrame({"Indicator":["EMA20","EMA50","RSI14","MACD","MACD signal","ATR14","VWAP / proxy"],"Value":[last.EMA20,last.EMA50,last.RSI,last.MACD,last.MACD_SIGNAL,last.ATR,last.VWAP]}).round(3),hide_index=True,use_container_width=True)
-            st.caption(f"Last candle: {df.index[-1]}")
-    except Exception as exc:
-        st.error("Market data could not be loaded. The free provider may be unavailable or rate-limited.")
-        st.caption(str(exc)[:250])
-with tabs[1]:
-    st.subheader("Technical stock scanner")
-    st.caption("Scans up to 15 selected stocks using EMA, RSI, MACD and VWAP alignment.")
-    if scan:
-        if not selected: st.warning("Select at least one stock.")
-        elif len(selected)>15: st.warning("Maximum 15 stocks per scan.")
-        else:
-            rows=[]; bar=st.progress(0)
-            for i,name in enumerate(selected):
-                ticker=STOCKS[scan_group][name]
-                try:
-                    x=add_indicators(load(ticker,"6mo","1d"))
-                    if len(x)<55: rows.append({"Stock":name,"Symbol":ticker,"Trend":"Insufficient data","Score":None,"Close":None,"RSI":None})
-                    else:
-                        r=classify_trend(x); z=x.iloc[-1]
-                        rows.append({"Stock":name,"Symbol":ticker,"Trend":r["label"],"Score":r["score"],"Close":round(float(z.Close),2),"RSI":round(float(z.RSI),1) if pd.notna(z.RSI) else None,"Evidence":r["summary"]})
-                except Exception as e: rows.append({"Stock":name,"Symbol":ticker,"Trend":"Unavailable","Score":None,"Close":None,"RSI":None,"Evidence":str(e)[:100]})
-                bar.progress((i+1)/len(selected))
-            out=pd.DataFrame(rows); st.dataframe(out,hide_index=True,use_container_width=True)
-            st.download_button("Download CSV",out.to_csv(index=False),"niftymind_scan.csv","text/csv")
-    else: st.info("Choose stocks in the sidebar and click Run stock scan.")
-with tabs[2]:
-    st.markdown("""### Indicator guide
-- **EMA 20 / 50:** short- and medium-term trend alignment.
-- **RSI 14:** momentum oscillator from 0–100; 50 is a common momentum reference.
-- **MACD:** moving-average momentum; compare MACD with its signal line.
-- **VWAP:** intraday volume-weighted average; resets each session.
-- **ATR 14:** recent volatility range, not a directional forecast.
+            st.info("No depth levels were returned in the last quote.")
+    else:
+        st.info("Fetch a market quote in Market overview to inspect its depth snapshot.")
+    st.divider()
+    st.subheader("Footprint / Volume Delta / CVD")
+    st.info(footprint_status())
+    st.caption("This version deliberately does not estimate executed buy/sell volume from OHLCV or order-book quantities.")
 
-Daily candles do not have a true session VWAP; NiftyMind displays a rolling 20-session volume-weighted price proxy instead.
+with tab_options:
+    st.subheader("Options Chain & Greeks")
+    underlying = st.selectbox("Underlying", ["NIFTY", "BANKNIFTY"], key="opt_underlying")
+    if client:
+        if st.button("Load available expiries", key="expiry_load"):
+            try:
+                st.session_state["expiries"] = client.expiries(underlying)
+                st.session_state["expiry_underlying"] = underlying
+            except GrowwAPIError as exc:
+                st.error(str(exc))
+    expiries = st.session_state.get("expiries", []) if st.session_state.get("expiry_underlying") == underlying else []
+    if expiries:
+        expiry = st.selectbox("Expiry date", expiries)
+        if st.button("Fetch option chain", disabled=client is None):
+            try:
+                payload = client.option_chain(underlying, expiry)
+                st.session_state["option_chain"] = payload
+                st.session_state["option_chain_key"] = (underlying, expiry)
+            except GrowwAPIError as exc:
+                st.error(str(exc))
+        payload = st.session_state.get("option_chain")
+        if payload and st.session_state.get("option_chain_key") == (underlying, expiry):
+            st.metric("Underlying LTP", f"₹{float(payload.get('underlying_ltp') or 0):,.2f}")
+            frame = normalize_chain(payload)
+            if not frame.empty:
+                st.dataframe(frame, use_container_width=True, hide_index=True)
+                st.download_button("Download option chain CSV", frame.to_csv(index=False), f"{underlying}_{expiry}_chain.csv", "text/csv")
+                selected_type = st.radio("Show side", ["Both", "CE", "PE"], horizontal=True)
+                view = frame if selected_type == "Both" else frame[frame["Type"] == selected_type]
+                st.plotly_chart(px.scatter(view, x="Strike", y="Delta", color="Type", size="Volume", hover_data=["LTP","OI","Gamma","Theta","Vega","IV"], title="Strike-wise Delta"), use_container_width=True)
+            else:
+                st.warning("Groww returned no option strikes for this expiry.")
+    else:
+        st.info("Load expiries to select a contract date. This requires an active Groww data subscription.")
+    st.caption("Greeks are provider values. Delta is option-price sensitivity to a ₹1 move in the underlying; Theta and Vega are model sensitivities, not guaranteed outcomes.")
 
-### Signal score
-Five checks score +1 or -1: close vs EMA20, EMA20 vs EMA50, MACD vs signal, RSI vs 50, and close vs VWAP/proxy. Score ≥ +3 is labelled Bullish; score ≤ -3 Bearish; otherwise Sideways / mixed. These are rule-based labels, not calibrated probabilities.
+with tab_paper:
+    st.subheader("Paper Trading Simulator")
+    st.caption("Simulated trades only. No orders are sent to Groww.")
+    if "paper_trades" not in st.session_state:
+        st.session_state["paper_trades"] = []
+    with st.form("paper_open_form"):
+        symbol = st.text_input("Instrument / option symbol", "NIFTY")
+        side = st.selectbox("Side", ["BUY", "SELL"])
+        entry = st.number_input("Entry premium / price", min_value=0.05, value=100.0, step=0.05)
+        qty = st.number_input("Quantity (units)", min_value=1, value=1, step=1)
+        stop = st.number_input("Stop-loss (optional; 0 = none)", min_value=0.0, value=0.0)
+        target = st.number_input("Target (optional; 0 = none)", min_value=0.0, value=0.0)
+        submit = st.form_submit_button("Open paper position")
+    if submit:
+        trade = open_paper_trade(symbol, side, entry, qty, stop or None, target or None)
+        trade["id"] = len(st.session_state["paper_trades"]) + 1
+        st.session_state["paper_trades"].append(trade)
+        st.success("Paper position recorded.")
+    if st.session_state["paper_trades"]:
+        st.dataframe(pd.DataFrame(st.session_state["paper_trades"]), use_container_width=True, hide_index=True)
+        st.subheader("Mark-to-market calculator")
+        open_ids = [i for i,t in enumerate(st.session_state["paper_trades"]) if t["status"] == "OPEN"]
+        if open_ids:
+            idx = st.selectbox("Position", open_ids, format_func=lambda i: f"#{st.session_state['paper_trades'][i]['id']} · {st.session_state['paper_trades'][i]['symbol']}")
+            mark = st.number_input("Current / exit price", min_value=0.0, value=float(st.session_state["paper_trades"][idx]["entry"]), step=0.05)
+            st.metric("Gross simulated P&L", f"₹{mark_to_market(st.session_state['paper_trades'][idx], mark):,.2f}")
+            st.caption("Excludes brokerage, taxes, slippage and option lot-size conversion. This is not a broker ledger.")
+    else:
+        st.info("No paper positions yet. Create a simulated position above.")
 
-### Data and safety
-Yahoo Finance via yfinance is unofficial and may be delayed, incomplete or throttled. Verify quotes with your broker. Phase 1 is paper analysis only: no broker connection, options chain, order placement or investment advice.
-""")
 st.divider()
-st.caption("NiftyMind AI · Phase 1 · Paper analysis only · Not investment advice")
+st.caption("Educational analysis only. Market data requires an active Groww Trading API plan. Never treat liquidity imbalance or option Greeks as a standalone trade signal.")
